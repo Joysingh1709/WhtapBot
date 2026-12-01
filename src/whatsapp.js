@@ -2,6 +2,7 @@ import makeWASocket, {
   useMultiFileAuthState,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   Browsers,
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
@@ -26,6 +27,26 @@ function setStatus(status) {
 
 let sock = null;
 let reconnectTimer = null;
+let failures = 0; // consecutive failed connection attempts; drives the reconnect back-off
+
+// WhatsApp rejects clients that announce an old Web version (close code 405). The version bundled with Baileys, and the one
+// in Baileys' repo metadata, both lag behind, so ask web.whatsapp.com for the live one and remember the last good answer.
+const VERSION_FILE = path.join(DATA_DIR, 'wa-version.json');
+async function resolveWaVersion() {
+  try {
+    const r = await fetchLatestWaWebVersion();
+    if (r?.isLatest && Array.isArray(r.version)) {
+      try { fs.writeFileSync(VERSION_FILE, JSON.stringify(r.version)); } catch { /* cache is optional */ }
+      return r.version;
+    }
+  } catch { /* fall through */ }
+  try {
+    const cached = JSON.parse(fs.readFileSync(VERSION_FILE, 'utf8'));
+    if (Array.isArray(cached) && cached.length === 3) { console.log('[whatsapp] could not reach web.whatsapp.com, using last known version', cached.join('.')); return cached; }
+  } catch { /* no cache yet */ }
+  const r = await fetchLatestBaileysVersion().catch(() => ({}));
+  return r.version; // undefined → Baileys' bundled default
+}
 
 export class SendError extends Error {
   constructor(message, { permanent = false, notConnected = false } = {}) {
@@ -40,7 +61,7 @@ export async function connect() {
   setStatus('connecting');
 
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-  const { version } = await fetchLatestBaileysVersion().catch(() => ({}));
+  const version = await resolveWaVersion();
 
   sock = makeWASocket({
     version,
@@ -60,6 +81,7 @@ export async function connect() {
     }
     if (connection === 'open') {
       wa.qr = null;
+      failures = 0;
       wa.me = sock.user?.id?.split(':')[0]?.split('@')[0] ?? null;
       setStatus('open');
       console.log(`[whatsapp] connected as ${wa.me}`);
@@ -74,9 +96,11 @@ export async function connect() {
         fs.rmSync(AUTH_DIR, { recursive: true, force: true });
         reconnectTimer = setTimeout(connect, 1000);
       } else {
-        // 515 restartRequired is normal right after scanning the QR.
-        const delay = code === DisconnectReason.restartRequired ? 500 : 3000;
-        console.log(`[whatsapp] connection closed (code ${code}); reconnecting`);
+        // 515 restartRequired is normal right after scanning the QR. Anything else backs off (3 s, 6 s, 12 s … 5 min) so a
+        // server-side rejection isn't hammered thousands of times.
+        failures = code === DisconnectReason.restartRequired ? 0 : failures + 1;
+        const delay = code === DisconnectReason.restartRequired ? 500 : Math.min(3000 * 2 ** Math.min(failures - 1, 7), 300_000);
+        console.log(`[whatsapp] connection closed (code ${code}); reconnecting in ${Math.round(delay / 1000)}s${code === 405 ? ' (405 = WhatsApp rejected the client version)' : ''}`);
         reconnectTimer = setTimeout(connect, delay);
       }
     }
